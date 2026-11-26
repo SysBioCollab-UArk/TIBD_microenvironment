@@ -821,8 +821,8 @@ class ParameterCalibration(object):
                 else:  # use timeout option (if PyDREAM ran as expected, this shouldn't be necessary)
                     output = None
                     with multiprocessing.Pool(processes=1) as pool:
-                        future_output = pool.apply_async(run_simulation, (sim_protocols[n], tspans[n],
-                                                                          param_values,))
+                        future_output = pool.apply_async(run_simulation,
+                                                         (sim_protocols[n], tspans[n], param_values,))
                         try:
                             output = future_output.get(timeout=timeout_seconds)  # Wait for completion
                         except multiprocessing.TimeoutError:
@@ -877,12 +877,14 @@ class ParameterCalibration(object):
                     qs = weighted_percentile_linear_axis0(yvals, counts_n, fill_between)
                     yvals_min = qs[0].reshape(-1, len(tspans[n]))
                     yvals_max = qs[1].reshape(-1, len(tspans[n]))
+                    yvals_mean = np.average(yvals, axis=0, weights=counts_n).reshape(-1, len(tspans[n]))
                     # loop over each sub-experiment (if there's only 1 expt, will only loop once)
                     hatch_patterns = [None, '/', '\\', '|', '-', '+', 'x', 'o', 'O', '.', '*']
-                    for j, (ymin, ymax) in enumerate(zip(yvals_min, yvals_max)):
+                    for j, (ymin, ymax, ymean) in enumerate(zip(yvals_min, yvals_max, yvals_mean)):
                         hatch = hatch_patterns[j % len(hatch_patterns)]
                         plt.fill_between(tspans[n], ymin, ymax, alpha=0.25, color=colors[n][i], hatch=hatch,
                                          hatch_linewidth=3, label=leg_labels[n][i])
+                        plt.plot(tspans[n], ymean, color=colors[n][i], lw=2, ls='--')
                         # save simulation data, if requested
                         if save_sim_data:
                             sim_id = experiments[n] if n < n_experiments else n

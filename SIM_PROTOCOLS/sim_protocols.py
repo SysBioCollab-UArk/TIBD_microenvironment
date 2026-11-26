@@ -201,7 +201,7 @@ class ScaleBkProtocol(object):
 
     def __init__(self, sim_protocol, observables, expt_data):
         self.sim_protocol = sim_protocol
-        self.observables = [observables] if isinstance(observables, str) else observables
+        self.observables = [observables] if isinstance(observables, str) else [obs for obs in observables]
         self.expt_data = expt_data
         self.fit_Bk_func = self._fit_Bk_weighted if 'stderr' in self.expt_data.columns else self._fit_Bk
         self.t_data = np.sort(self.expt_data['time'].unique())
@@ -344,10 +344,12 @@ if __name__ == "__main__":
     # Experiment C
     # bisphos_injection = SequentialInjections(sim, t_equil=500, time_perturb_value={6: ('Bisphos()', 1)})
 
-    '''tspan_mask = {
+    '''
+    tspan_mask = {
         'Bone_tot': [[True, False, True, True, True, True], [True, True, True, True, True, True]],
         'Tumor_tot': [[False, False, False, True, True, True], [False, False, False, True, True, True]],
-    }'''
+    }
+    '''
 
     for obs in observables:
         plt.figure(obs)

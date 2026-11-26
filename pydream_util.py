@@ -717,8 +717,7 @@ def load_pydream_history(history_file, nparams, nchains, history_thin=1, nseedch
 
 def weighted_percentile_linear_1d(values, weights, percentiles):
     """
-    Mimic np.percentile(repeated_values, q, method='linear')
-    without explicitly repeating values.
+    Mimic np.percentile(repeated_values, q, method='linear') without explicitly repeating values.
 
     Parameters
     ----------
@@ -732,8 +731,7 @@ def weighted_percentile_linear_1d(values, weights, percentiles):
     Returns
     -------
     result : ndarray
-        Weighted percentile value(s), matching linear interpolation
-        on the repeated sample.
+        Weighted percentile value(s), matching linear interpolation on the repeated sample.
     """
     values = np.asarray(values, dtype=float)
     weights = np.asarray(weights, dtype=np.int64)
@@ -822,9 +820,7 @@ def weighted_percentile_linear_axis0(yvals, weights, percentiles):
     out = np.empty((len(percentiles), yvals_2d.shape[1]), dtype=float)
 
     for j in range(yvals_2d.shape[1]):
-        out[:, j] = weighted_percentile_linear_1d(
-            yvals_2d[:, j], weights, percentiles
-        )
+        out[:, j] = weighted_percentile_linear_1d(yvals_2d[:, j], weights, percentiles)
 
     out = out.reshape((len(percentiles),) + trailing_shape)
 
