@@ -791,7 +791,7 @@ class ParameterCalibration(object):
         # run simulations using only unique parameter samples
         samples_unique, counts = np.unique(param_samples, return_counts=True, axis=0)
         # FOR DEBUGGING ###
-        if num_tc is not None:
+        if num_tc is not None and num_tc < len(samples_unique):
             samples_unique = samples_unique[:num_tc]
             counts = counts[:num_tc]
         # #################
