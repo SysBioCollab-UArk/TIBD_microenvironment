@@ -45,21 +45,113 @@ def _run_one_sample_with_timeout(args, timeout_seconds):
             return None, True
 
 
+
 class SimulationProtocol(object):
-    def __init__(self, solver, t_equil=None):
+
+    def __init__(self, solver, t_equil=None, adapt_equil=False, warm_start=None):
         self.solver = solver
         self.t_equil = t_equil
 
-    # default simulation protocol (can be overwritten)
+        if warm_start is not None and (not callable(warm_start) or t_equil is None):
+            raise ValueError("warm_start must be callable and requires t_equil.")
+        self.warm_start = warm_start
+
+        # process adaptive equilibration settings
+        _adapt_equil = {'rtol': 1e-3, 'atol': 1e-6, 'npts': 11, 'window': 0.2, 'max_attempts': 20}
+
+        self.adapt_equil = adapt_equil
+        if self.adapt_equil is True:
+            self.adapt_equil = _adapt_equil
+        elif isinstance(self.adapt_equil, dict):
+            if set(self.adapt_equil) - set(_adapt_equil):
+                raise ValueError('Unrecognized \'adapt_equil\' argument.')
+            _adapt_equil.update(adapt_equil)
+            self.adapt_equil = _adapt_equil
+        elif self.adapt_equil is not False:
+            raise ValueError('\'adapt_equil\' must be a bool or dict.')
+
+        # validate equilibration settings
+        self._validate_equilibration_settings()
+
+    # validate equilibration settings
+    def _validate_equilibration_settings(self):
+        if self.t_equil is not None and (not np.isfinite(self.t_equil) or self.t_equil <= 0):
+            raise ValueError('\'t_equil\' must be finite and positive.')
+
+        if self.adapt_equil:
+            if self.t_equil is None:
+                raise ValueError('t_equil must be specified for adaptive equilibration.')
+
+            if not isinstance(self.adapt_equil['npts'], (int, np.integer)) or self.adapt_equil['npts'] < 2:
+                raise ValueError('\'npts\' must be an integer >= 2.')
+
+            if not 0 < self.adapt_equil['window'] <= 1:
+                raise ValueError('\'window\' must be in the interval (0, 1].')
+
+            if not isinstance(self.adapt_equil['max_attempts'], (int, np.integer)) or \
+                    self.adapt_equil['max_attempts'] < 1:
+                raise ValueError('\'max_attempts\' must be a positive integer.')
+
+            if not all(np.isfinite(self.adapt_equil[k]) and self.adapt_equil[k] >= 0 for k in ('rtol', 'atol')):
+                raise ValueError('Equilibration tolerances (\'rtol\', \'atol\') must be finite and nonnegative.')
+
+    # run equilibration, followed by the simulation protocol
     def run(self, tspan, param_values):
+        initials = None
+
         if self.t_equil is not None:
-            out = self.solver.run(tspan=np.linspace(-self.t_equil + tspan[0], tspan[0], 2),
-                                  param_values=param_values)
-            initials = out.species[-1]
+            initials, failure_dtype = self.equilibrate(param_values)
+
+            # return NaN outputs if equilibration failed
+            if failure_dtype is not None:
+                return np.full(len(tspan), np.nan, dtype=failure_dtype)
+
+        return self._run(tspan, param_values, initials)
+
+    # default simulation protocol (can be overridden)
+    def _run(self, tspan, param_values, initials):
+        return self.solver.run(tspan=tspan, param_values=param_values, initials=initials).all
+
+    # fixed or adaptive pre-equilibration
+    def equilibrate(self, param_values):
+        initials = None
+
+        initializer = getattr(self, "warm_start", None)
+        if initializer is not None:
+            initials = np.asarray(initializer(param_values), dtype=float).copy()
+            if initials.shape != (len(self.solver.model.species),) or not np.isfinite(initials).all() \
+                    or np.any(initials < 0):
+                raise ValueError("Invalid warm-start species vector.")
+
+        # define equilibration time grid and maximum number of attempts
+        if self.adapt_equil:
+            tspan = np.linspace((1 - self.adapt_equil['window']) * self.t_equil, self.t_equil, self.adapt_equil['npts'])
+            if self.adapt_equil['window'] < 1.0:
+                tspan = np.insert(tspan, 0, 0.)
+            max_attempts = self.adapt_equil['max_attempts']
         else:
-            initials = None
-        output = self.solver.run(tspan=tspan, param_values=param_values, initials=initials).all
-        return output
+            tspan = np.array([0., self.t_equil])
+            max_attempts = 1
+
+        for n in range(max_attempts):
+            out = self.solver.run(tspan=tspan, param_values=param_values, initials=initials)
+
+            # check for failed or incomplete simulations
+            if len(out.species) != len(tspan) or not np.isfinite(out.species).all():
+                return None, out.all.dtype
+
+            # use final species concentrations as initials for next simulation
+            initials = out.species[-1].copy()
+
+            # return if fixed-duration equilibration is complete
+            # or equilibrium is detected
+            if not self.adapt_equil or \
+                    detect_equilibrium(out.species[-self.adapt_equil['npts']:], rtol=self.adapt_equil['rtol'],
+                                       atol=self.adapt_equil['atol']):
+                return initials, None
+
+        # maximum number of equilibration attempts reached
+        return None, out.all.dtype
 
 
 class ParameterCalibration(object):
@@ -462,18 +554,16 @@ class ParameterCalibration(object):
             log_ps[-1][np.isinf(log_ps[-1])] = np.nan
         log_ps = np.array(log_ps)
 
-        # plot the likelihoods
+        # plot the log posterior densities
         plt.figure(constrained_layout=True)
-        # calculate mean and variance for last half of steps
+        # calculate pooled mean and variance of post-burn-in log posterior densities
         burnin = int(max(iterations) / 2)
-        log_ps_max = -np.inf
-        log_ps_mean = 0
-        log_ps_var = 0
+        log_ps_max = np.nanmax(log_ps)
+        log_ps_mean = np.nanmean(log_ps[:, burnin:])
+        log_ps_var = np.nanvar(log_ps[:, burnin:])
+        # plot individual chains
         for i, chain in enumerate(chains):
             plt.plot(range(len(log_ps[i])), log_ps[i], label='chain %d' % chain)
-            log_ps_max = np.nanmax(log_ps[i]) if log_ps_max < np.nanmax(log_ps[i]) else log_ps_max
-            log_ps_mean += np.nanmean(log_ps[i][burnin:]) / len(chains)
-            log_ps_var += np.nanvar(log_ps[i][burnin:]) / len(chains)  # mean of the variances, but that's fine
         # plot the mean over all chains
         steps = list(np.arange(0, len(log_ps[0]), len(log_ps[0]) // 100))
         plt.plot(steps, np.nanmean(log_ps, axis=0)[steps], 'k', lw=2, label='average')
@@ -790,17 +880,20 @@ class ParameterCalibration(object):
 
         # run simulations using only unique parameter samples
         samples_unique, counts = np.unique(param_samples, return_counts=True, axis=0)
-        # FOR DEBUGGING ###
+
+        # randomly select a subset of unique parameter samples, if requested (useful for DEBUGGING)
         if num_tc is not None and num_tc < len(samples_unique):
-            samples_unique = samples_unique[:num_tc]
-            counts = counts[:num_tc]
-        # #################
+            rng = np.random.default_rng(42)
+            idxs = rng.choice(len(samples_unique), size=num_tc, replace=False)
+            samples_unique = samples_unique[idxs]
+            counts = counts[idxs]
+
         # save simulation data, if requested
         if save_sim_data is not False:
             filename = 'SIM_DATA' if save_sim_data is True else save_sim_data
             csvfile = open("%s.csv" % filename, 'w')
             csvwriter = csv.writer(csvfile, delimiter=',')
-            csvwriter.writerow(['observable', 'time', 'yval_min', 'yval_max', 'sim_id'])
+            csvwriter.writerow(['observable', 'time', 'yval_min', 'yval_max', 'yval_mean', 'sim_id'])
         # loop over simulations (experiments + perturbations)
         print('Running %d simulations (of %d samples)' % (len(samples_unique), len(param_samples)))
         for n in range(n_sims):
@@ -812,7 +905,7 @@ class ParameterCalibration(object):
             outputs = []
             ##########
             # serial simulations
-            counts_n = counts.copy()  # don't change 'counts' array, make a copy
+            timed_out_mask = np.zeros(len(samples_unique), dtype=bool)
             for i, sample in enumerate(samples_unique):
                 print(i, end=' ')
                 param_values[parameter_idxs] = 10 ** sample[samples_idxs[n]]
@@ -828,11 +921,12 @@ class ParameterCalibration(object):
                         except multiprocessing.TimeoutError:
                             print(f"Skipping parameter sample {i} due to timeout.")
                             pool.terminate()  # Kill the process if it exceeds the timeout
-                            counts_n = np.delete(counts_n, i, axis=0)  # remove counts for this parameter set
+                            timed_out_mask[i] = True
                     if output is not None:
                         outputs.append(output)
                 if (i + 1) % 20 == 0:
                     print()
+            counts_n = counts[~timed_out_mask]
             ##########
             '''# parallel simulations (not yet working)
             sample_args = [
@@ -888,7 +982,7 @@ class ParameterCalibration(object):
                         # save simulation data, if requested
                         if save_sim_data:
                             sim_id = experiments[n] if n < n_experiments else n
-                            for line in zip(tspans[n], ymin, ymax):
+                            for line in zip(tspans[n], ymin, ymax, ymean):
                                 csvwriter.writerow([obs_name] + list(line) + [sim_id])
 
                 # plot individual time courses

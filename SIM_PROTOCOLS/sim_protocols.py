@@ -5,6 +5,108 @@ from operator import truediv
 from pandas.api.types import is_list_like
 
 
+class ConservationWarmStart:
+    """
+    Deterministic conservation-preserving initialization for a verified model.
+
+    C, target_map, reference and anchors must be in the solver's species and parameter order. Model-specific
+    verification belongs in setup, not the MCMC loop.
+    """
+    def __init__(self, C, target_map, reference, anchors):
+        self.C = np.array(C, dtype=float, copy=True)
+        self.target_map = np.array(target_map, dtype=float, copy=True)
+        self.reference = np.array(reference, dtype=float, copy=True)
+        self.anchors = np.array(anchors, dtype=int, copy=True)
+        if self.C.ndim != 2 or not all(self.C.shape):
+            raise ValueError('C must be a nonempty matrix.')
+        n_pools, n_species = self.C.shape
+        if (self.target_map.ndim != 2 or self.target_map.shape[0] != n_pools or
+                self.reference.shape != (n_species,) or self.anchors.shape != (n_pools,) or
+                np.any(self.anchors < 0) or np.any(self.anchors >= n_species) or
+                not np.array_equal(self.C[:, self.anchors], np.eye(n_pools))):
+            raise ValueError('Invalid matrix, reference or anchor dimensions.')
+        for a in (self.C, self.target_map, self.reference):
+            if not np.isfinite(a).all() or np.any(a < 0):
+                raise ValueError('Matrices and reference must be finite and nonnegative.')
+        self.totals = self.C @ self.reference
+        self.mask = self.C > 0
+        self.unconserved = ~np.any(self.mask, axis=0)
+
+
+    @classmethod
+    def from_file(cls, solver, reference_file, no_sample):
+        """Load and verify an audited reference for a PySB model.
+
+        The NPZ archive must contain the audited species order, stoichiometry, reference, conservation matrix, anchors,
+        nominal initial species vector, and sampled parameter names and nominal values. Initial amounts must be
+        specified by model Parameters, not Expressions.
+        """
+        model = solver.model
+        with np.load(reference_file, allow_pickle=False) as data:
+            C = data['C']
+            S = data['S']
+            reference = data['reference']
+            anchors = data['anchors']
+            species = data['species'].tolist()
+            sampled_names = data['sampled_names'].tolist()
+            sampled_nominal = data['sampled_nominal']
+            nominal_initials = data['nominal_initials']
+
+        params = list(model.parameters)
+        names = [p.name for p in params]
+        base = np.array([p.value for p in params], dtype=float)
+        sampled = [i for i, name in enumerate(names) if name not in no_sample]
+        if ([names[i] for i in sampled] != sampled_names or
+                not np.array_equal(base[sampled], sampled_nominal)):
+            raise ValueError('Sampled parameters differ from the audited model.')
+
+        # Generate/verify the network and map initial amounts to species.
+        out = solver.run(tspan=np.array([0., 1.]), param_values=base.copy())
+        if [str(sp) for sp in model.species] != species:
+            raise ValueError('Species ordering differs from the audited model.')
+        current_S = np.zeros((len(species), len(model.reactions)), dtype=int)
+        for j, reaction in enumerate(model.reactions):
+            for i in reaction['reactants']:
+                current_S[int(i), j] -= 1
+            for i in reaction['products']:
+                current_S[int(i), j] += 1
+        if not np.array_equal(current_S, S) or np.any(C @ current_S):
+            raise ValueError('Reaction stoichiometry differs from the audited model.')
+
+        I = np.zeros((len(species), len(params)), dtype=int)
+        for initial in model.initials:
+            I[model.get_species_index(initial.pattern), names.index(initial.value.name)] += 1
+        if (not np.allclose(I @ base, out.species[0], rtol=1e-12, atol=1e-12) or
+                not np.allclose(I @ base, nominal_initials, rtol=1e-12, atol=1e-12)):
+            raise ValueError('Initial amount mapping differs from the audited model.')
+        if not np.allclose(C @ reference, C @ I @ base, rtol=1e-10, atol=1e-10):
+            raise ValueError('Nominal reference does not satisfy conservation.')
+
+        return cls(C, C @ I, reference, anchors)
+
+
+    def __call__(self, param_values):
+        pv = np.asarray(param_values, dtype=float)
+        if pv.shape != (self.target_map.shape[1],) or not np.isfinite(pv).all():
+            raise ValueError('Expected a finite full parameter vector.')
+        target = self.target_map @ pv
+        if not np.isfinite(target).all() or np.any(target < 0):
+            raise ValueError('Invalid conserved pool targets.')
+        ratios = np.divide(target, self.totals, out=np.ones_like(target), where=self.totals > 0)
+        ratios[target == 0] = 0.
+        factors = np.min(np.where(self.mask, ratios[:, None], np.inf), axis=0)
+        factors[self.unconserved] = 1.
+        x = self.reference * factors
+        residual = target - self.C @ x
+        if np.any(residual < -1e-10 * np.maximum(target, 1.)):
+            raise RuntimeError('Scaling exceeded a pool target.')
+        x[self.anchors] += np.maximum(residual, 0.)
+        if (not np.isfinite(x).all() or np.any(x < 0) or
+                not np.allclose(self.C @ x, target, rtol=1e-10, atol=1e-10)):
+            raise RuntimeError('Warm start failed conservation/nonnegativity check.')
+        return x
+
+
 def validate_time_perturb_value(time_perturb_value):
     """
     Validates and **modifies in place** the given dictionary to ensure it follows the expected format:
@@ -59,8 +161,8 @@ def validate_time_perturb_value(time_perturb_value):
 
 
 class SequentialInjections(SimulationProtocol):
-    def __init__(self, solver, t_equil=None, time_perturb_value=None):
-        super().__init__(solver, t_equil)
+    def __init__(self, solver, t_equil=None, time_perturb_value=None, adapt_equil=False, warm_start=None):
+        super().__init__(solver, t_equil, adapt_equil=adapt_equil, warm_start=warm_start)
         self.time_perturb_value = {} if time_perturb_value is None else validate_time_perturb_value(time_perturb_value)
         # use a set ({}) to get unique perturb names
         perturbs = {perturb[0] for perturbations in self.time_perturb_value.values() for perturb in perturbations}
@@ -70,7 +172,7 @@ class SequentialInjections(SimulationProtocol):
         self.sp_names = [str(sp) for sp in self.solver.model.species]
         self.par_names = [p.name for p in self.solver.model.parameters]
 
-    def run(self, tspan, param_values):
+    def _run(self, tspan, param_values, initials):
 
 
         def save_output():
@@ -87,27 +189,14 @@ class SequentialInjections(SimulationProtocol):
             # if last output point isn't in this tspan, remove it
             return return_array if is_in_array(tspan_i[-1], tspan) else return_array[:-1]
 
-
         if len(self.time_perturb_value.keys()) == 0:  # just do the default simulation protocol
-            return super().run(tspan, param_values)
+            return super()._run(tspan, param_values, initials)
 
         # loop over sorted perturbation times, in case any are < tspan[0]
         sorted_perturb_times = sorted(self.time_perturb_value.keys())
-        # equilibration
-        if self.t_equil is not None:
-            min_tsim = min(sorted_perturb_times[0], tspan[0])  # min of perturb time and tspan[0]
-            out = self.solver.run(tspan=np.linspace(-self.t_equil + min_tsim, min_tsim, 2),
-                                  param_values=param_values)
-            initials = out.species[-1]
-            # if there are NaNs or +/- infs in the initials, return an array of NaNs for all time points in tspan
-            # if np.any(np.isnan(initials)):
-            if not np.isfinite(initials).all():
-                output = np.array([tuple([np.nan for _ in out.all.dtype.names]) for _ in tspan],
-                                  dtype=out.all.dtype)
-                return output  # out.all
-        else:
-            # set initials for next iteration
-            initials = [init for init in self.solver.initials[0]]
+        # set initial species concentrations if no pre-equilibration was performed
+        if initials is None:
+            initials = self.solver.initials[0].copy()
         # sort drug treatments by time of application and loop over them
         output = []
         pert_time_last = np.inf
@@ -126,9 +215,7 @@ class SequentialInjections(SimulationProtocol):
                 # if there are NaNs or +/- infs in the initials, return an array of NaNs for all time points in tspan
                 # if np.any(np.isnan(initials)):
                 if not np.isfinite(initials).all():
-                    output = np.array([tuple([np.nan for _ in output.dtype.names]) for _ in tspan],
-                                          dtype=output.dtype)
-                    return output
+                    return np.full(len(tspan), np.nan, dtype=output.dtype)
             # save the perturbation time for the next iteration
             pert_time_last = pert_time
             # add perturbations to initials or param_values for next iteration
@@ -152,14 +239,16 @@ class SequentialInjections(SimulationProtocol):
 
 class ParallelExperiments(SimulationProtocol):
     # noinspection PyMissingConstructor
-    def __init__(self, solver, t_equil=None, time_perturb_value=None, scale_by_eidx_time=None):
+    def __init__(self, solver, t_equil=None, time_perturb_value=None, scale_by_eidx_time=None, adapt_equil=False,
+                 warm_start=None):
         # if a dict is passed, wrap it in a list
         if isinstance(time_perturb_value, dict):
             time_perturb_value = [time_perturb_value]
         # create SequentialInjections objects to run simulations
         self.sim_protocols = []
         for tpv in time_perturb_value:
-            self.sim_protocols.append(SequentialInjections(solver, t_equil, tpv))
+            self.sim_protocols.append(SequentialInjections(solver, t_equil, tpv, adapt_equil=adapt_equil,
+                                                           warm_start=warm_start))
         # dict with observables as keys and tuples with experiment index and times of data points to scale by
         self.scale_by_eidx_time = {} if scale_by_eidx_time is None else scale_by_eidx_time
         # Example 1: Divide 'pSmad23' values by value of 'pSmad23' in expt 0 at t=14
@@ -206,6 +295,7 @@ class ScaleBkProtocol(object):
         self.fit_Bk_func = self._fit_Bk_weighted if 'stderr' in self.expt_data.columns else self._fit_Bk
         self.t_data = np.sort(self.expt_data['time'].unique())
         self.tspan_idxs = None
+        self._cached_tspan = None
         self.tspan_mask = {}
         for obs in self.expt_data['observable'].unique():
             t_data_obs = np.sort(self.expt_data[self.expt_data['observable'] == obs]['time'].unique())
@@ -224,8 +314,10 @@ class ScaleBkProtocol(object):
         return np.sum(w * y_sim * y_data) / np.sum(w * y_sim ** 2)
 
     def run(self, tspan, param_values):
-        if self.tspan_idxs is None:  # determine these indices just once
-            self.tspan_idxs = list(np.searchsorted(tspan, self.t_data))
+        # determine time point indices whenever tspan changes
+        if self._cached_tspan is None or not np.array_equal(tspan, self._cached_tspan):
+            self.tspan_idxs = [find_exact_index(tspan, t) for t in self.t_data]
+            self._cached_tspan = np.array(tspan, copy=True)
         output_all = self.sim_protocol.run(tspan, param_values)
         for obs in self.observables:
             y_sim = output_all[obs][self.tspan_idxs][self.tspan_mask[obs]]
@@ -251,8 +343,7 @@ class Canon2008Protocol(SimulationProtocol):
     The protocol post-processes OC_score so it can be compared to pseudo-data rows in the calibration CSV.
     """
 
-    def __init__(self, solver, t_equil=None, time_perturb_value=None, thresh=1):
-
+    def __init__(self, solver, t_equil=None, time_perturb_value=None, thresh=1, adapt_equil=False, warm_start=None):
         if isinstance(time_perturb_value, dict):
             time_perturb_value = [time_perturb_value]
 
@@ -260,7 +351,8 @@ class Canon2008Protocol(SimulationProtocol):
             raise ValueError(
                 "Canon2008Protocol expects exactly three protocols: PBS, OPG-Fc 0.3 mg/kg, and OPG-Fc 3.0 mg/kg.")
 
-        self.sim_protocols = [SequentialInjections(solver, t_equil, tpv) for tpv in time_perturb_value]
+        self.sim_protocols = [SequentialInjections(solver, t_equil, tpv, adapt_equil=adapt_equil, warm_start=warm_start)
+                              for tpv in time_perturb_value]
         self.thresh = thresh  # threshold for OC concentration considered significantly greater than zero
 
 
