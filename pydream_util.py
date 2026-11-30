@@ -267,12 +267,14 @@ def add_plot_to_fig(sim_data, expt_data, expt_id, type='fill_between', xvals=Non
     legend_label = '%s (sim)' % label_dict.get(expt_id, expt_id)
     yval_min = sim_data.loc[sim_data['sim_id'] == expt_id, 'yval_min'].to_numpy()
     yval_max = sim_data.loc[sim_data['sim_id'] == expt_id, 'yval_max'].to_numpy()
+    yval_mean = sim_data.loc[sim_data['sim_id'] == expt_id, 'yval_mean'].to_numpy()
     if type == 'fill_between':
-        p = plt.plot(xvals_sim, (yval_min + yval_max) / 2, ls='--', label=legend_label)
+        p = plt.plot(xvals_sim, yval_mean, ls='--', label=legend_label)
         plt.fill_between(xvals_sim, yval_min, yval_max, alpha=0.25, color=p[0].get_color(), label='x')
     elif type == 'bar':
-        p = plt.bar(xvals_sim - 0.2, (yval_min + yval_max) / 2, yerr=(yval_max - yval_min) / 2, width=0.4, capsize=8,
-                    alpha=0.25, label=legend_label)
+        p = plt.bar(xvals_sim - 0.2, yval_mean, width=0.4, alpha=0.25, label=legend_label)
+        plt.errorbar(xvals_sim - 0.2, (yval_min + yval_max) / 2, yerr=(yval_max - yval_min) / 2, fmt='none',
+                     ecolor='black', capsize=8)
 
     # experimental data
     legend_label = '%s (expt)' % label_dict.get(expt_id, expt_id)
@@ -530,7 +532,32 @@ def plot_pydream_output(dirpath, calibrator, max_iter=None, **kwargs):
     return calibrator.create_figures(logps_files, samples_files, save_plots=dirpath, **kwargs)
 
 
-def detect_equilibrium(sim, tspan_linspace, rtol=1e-6, show_plot=False):
+def detect_equilibrium(species, rtol=1e-3, atol=1e-6):
+    """Assess species concentration stability over a time window.
+
+    species: 2D array with shape (n_time_points, n_species).
+    Returns True if all species satisfy the convergence criterion.
+    """
+
+    # validate input array
+    if species.ndim != 2 or species.shape[0] < 2 or species.shape[1] == 0:
+        raise ValueError('species must be a 2D array with at least two time points and one species.')
+
+    # check for nonfinite species concentrations
+    if not np.isfinite(species).all():
+        return False
+
+    # calculate the range of concentrations for each species
+    delta = np.ptp(species, axis=0)
+
+    # calculate the maximum absolute concentration of each species
+    scale = np.max(np.abs(species), axis=0)
+
+    # check convergence of all species
+    return bool(np.all(delta <= atol + rtol * scale))
+
+
+def detect_equilibrium_legacy(sim, tspan_linspace, rtol=1e-6, show_plot=False):
     fig1, ax1 = plt.subplots(constrained_layout=True, figsize=(6.4 * 1.5, 4.8))
     fig2, ax2 = plt.subplots(constrained_layout=True, figsize=(6.4 * 1.5, 4.8))
 
@@ -557,7 +584,7 @@ def detect_equilibrium(sim, tspan_linspace, rtol=1e-6, show_plot=False):
                 ax2.plot(tspan[1:], d_conc_dt, color=colors[n % len(colors)],
                          label=name[2:] if ADD_LABEL else None)  # d_conc/dt
                 # check for equilibrium
-                if d_conc_dt[-1] > rtol:
+                if abs(d_conc_dt[-1]) > rtol:
                     STOP = False
         print('Simulated %g time units:' % (tspan[-1]), end=' ')
         if not STOP:
@@ -584,7 +611,7 @@ def detect_equilibrium(sim, tspan_linspace, rtol=1e-6, show_plot=False):
     return tspan[-1]
 
 
-def remove_unneeded_observables(model, obs_to_keep=None):
+def remove_unneeded_observables(model: object, obs_to_keep: object = None) -> None:
     obs_to_keep = [] if obs_to_keep is None else [obs_to_keep] if isinstance(obs_to_keep, str) else list(obs_to_keep)
     # remove any entries in 'obs_to_keep' that aren't observable names (e.g., expression names)
     obs_to_keep = [obs_name for obs_name in obs_to_keep if obs_name in [obs.name for obs in model.observables]]
