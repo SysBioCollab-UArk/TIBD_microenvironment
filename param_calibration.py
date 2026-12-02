@@ -303,7 +303,14 @@ class ParameterCalibration(object):
             expt_idxs = np.arange(self.n_experiments)
         for n in expt_idxs:  # range(self.n_experiments):
             self.logp_data[n] = 0.  # reinitialize this to zero
-            self.param_values[self.parameter_idxs] = 10 ** y[self.samples_idxs[n]]
+            #####
+            # self.param_values[self.parameter_idxs] = 10 ** y[self.samples_idxs[n]]
+            with np.errstate(over='ignore', under='ignore', invalid='ignore'):
+                values = 10.0 ** y[self.samples_idxs[n]]
+            if not np.all(np.isfinite(values)) or np.any(values <= 0):
+                return -np.inf
+            self.param_values[self.parameter_idxs] = values
+            #####
             # run simulation
             output = self.sim_protocols[n].run(self.tdata[n], self.param_values)
             # calculate log-likelihood

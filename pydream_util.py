@@ -88,6 +88,36 @@ def alphanumeric_sort(values):
     return sorted(values, key=lambda s: [int(x) if x.isdigit() else x.lower() for x in re.split(r'(\d+)', s)])
 
 
+def generate_valid_starts(sampled_parameters, likelihood, nchains, timeout=60, max_attempts=100):
+
+    from pydream.model import Model
+    from pydream.Dream import Dream
+
+    dream_model = Model(likelihood=likelihood, sampled_parameters=sampled_parameters, timeout=timeout)
+    starts = []
+    for attempt in range(1, max_attempts + 1):
+        # Draw a parameter vector from the prior
+        q = Dream.draw_from_prior(sampled_parameters)
+
+        # Calculate log prior and log likelihood
+        logprior, loglike = dream_model.total_logp(q)
+        logp = logprior + loglike
+
+        print(f'Attempt {attempt}: logprior = {logprior:g}, loglike = {loglike:g}, logp = {logp:g}', flush=True)
+
+        # Retain only finite starting positions
+        if np.isfinite(logp):
+            if not any(np.array_equal(q, s) for s in starts):
+                starts.append(q.copy())
+                print(f'Accepted starting position {len(starts)} of {nchains}.', flush=True)
+
+        if len(starts) == nchains:
+            return starts
+
+    raise RuntimeError(
+        f'Found only {len(starts)} valid starting positions after {max_attempts} attempts.')
+
+
 def plot_expt_data(filepath, figures=None, label_dict=None, add_titles=False, separate_plots=True, show_plots=True,
                    save_plots=False, **kwargs):
 
