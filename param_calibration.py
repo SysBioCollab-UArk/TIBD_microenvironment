@@ -466,7 +466,8 @@ class ParameterCalibration(object):
             elif isinstance(_plot_pd_args['plot_priors'], dict):
                 _plot_pd_args['plot_priors']['priors'] = self.sampled_params_list
             else:
-                raise Exception("\'plot_priors\' must be either a bool or dict")
+                raise Exception("\'plot_priors\' must be either a bool or dict. "
+                                "Got a %s:" % type(_plot_pd_args['plot_priors']), _plot_pd_args['plot_priors'])
 
             param_samples, log_ps = \
                 self.plot_param_dist(samples_files, show_plot=False, save_plot=save_plots, **_plot_pd_args)
